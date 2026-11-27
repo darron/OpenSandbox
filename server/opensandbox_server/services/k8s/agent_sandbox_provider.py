@@ -19,6 +19,7 @@ Agent-sandbox workload provider implementation.
 import hashlib
 import logging
 import re
+import secrets
 from datetime import datetime
 from typing import Callable, Dict, List, Any, Optional
 
@@ -26,7 +27,10 @@ from kubernetes.client import ApiException
 
 from opensandbox_server.config import AppConfig
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
-from opensandbox_server.services.constants import OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_EXECD_ACCESS_TOKEN_METADATA_KEY,
+)
 from opensandbox_server.services.helpers import format_ingress_endpoint
 from opensandbox_server.api.schema import Endpoint, ImageSpec, PlatformSpec, Volume
 from opensandbox_server.services.k8s.agent_sandbox_template import AgentSandboxTemplateManager
@@ -134,6 +138,43 @@ class AgentSandboxProvider(WorkloadProvider):
             candidates.append(legacy)
         return candidates
 
+    def _merge_template_pod_extras(self, pod_spec: Dict[str, Any]) -> None:
+        """Preserve trusted template storage/security defaults after list replacement."""
+        template_spec = (
+            self.template_manager.get_base_template()
+            .get("spec", {}).get("podTemplate", {}).get("spec", {})
+        )
+        volumes = pod_spec.setdefault("volumes", [])
+        volume_names = {volume["name"] for volume in volumes}
+        for volume in template_spec.get("volumes", []) or []:
+            if volume["name"] not in volume_names:
+                volumes.append(volume)
+                volume_names.add(volume["name"])
+
+        templates = [
+            container for container in template_spec.get("containers", []) or []
+            if container.get("name") == "sandbox"
+        ]
+        if len(templates) > 1:
+            raise ValueError("agent-sandbox template has duplicate sandbox containers")
+        if not templates:
+            return
+        target = next(container for container in pod_spec["containers"] if container["name"] == "sandbox")
+        defaults = templates[0]
+        security = defaults.get("securityContext")
+        if isinstance(security, dict):
+            target["securityContext"] = self.template_manager._deep_merge(
+                security, target.get("securityContext") or {}
+            )
+        mounts = target.setdefault("volumeMounts", [])
+        mount_names = {mount["name"] for mount in mounts}
+        mount_paths = {mount["mountPath"] for mount in mounts}
+        for mount in defaults.get("volumeMounts", []) or []:
+            if mount["name"] not in mount_names and mount["mountPath"] not in mount_paths:
+                mounts.append(mount)
+                mount_names.add(mount["name"])
+                mount_paths.add(mount["mountPath"])
+
     def create_workload(
         self,
         sandbox_id: str,
@@ -207,6 +248,28 @@ class AgentSandboxProvider(WorkloadProvider):
         else:
             sandbox["spec"]["shutdownTime"] = expires_at.isoformat()
         merged_pod_spec = sandbox.get("spec", {}).get("podTemplate", {}).get("spec", {})
+        self._merge_template_pod_extras(merged_pod_spec)
+        # This provider uses classic bootstrap, not runtime binding. Install
+        # trusted credentials after template merging so neither request env nor
+        # a template can replace or duplicate them.
+        execd_token = secrets.token_urlsafe(32)
+        sandbox["metadata"].setdefault("annotations", {})[
+            SANDBOX_EXECD_ACCESS_TOKEN_METADATA_KEY
+        ] = execd_token
+        main_containers = [
+            container for container in merged_pod_spec["containers"]
+            if container["name"] == "sandbox"
+        ]
+        if len(main_containers) != 1:
+            raise ValueError("agent-sandbox template must contain exactly one container named sandbox")
+        main_container = main_containers[0]
+        main_container["env"] = [
+            item for item in main_container.get("env", [])
+            if item["name"] not in {"EXECD_ACCESS_TOKEN", "EXECD_RUNTIME_INIT"}
+        ] + [
+            {"name": "EXECD_ACCESS_TOKEN", "value": execd_token},
+            {"name": "EXECD_RUNTIME_INIT", "value": "false"},
+        ]
         if image_spec.auth:
             # Inject after the template merge: assigning before it would let
             # the runtime override replace template-provided imagePullSecrets.

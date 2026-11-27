@@ -63,7 +63,11 @@ from opensandbox_server.services.k8s.k8s_diagnostics import (
     K8sDiagnosticsMixin,
     K8sStartupDiagnosticsMixin,
 )
-from opensandbox_server.services.k8s.endpoint_resolver import _attach_egress_auth_headers, _attach_secure_access_headers
+from opensandbox_server.services.k8s.endpoint_resolver import (
+    _attach_egress_auth_headers,
+    _attach_execd_auth_headers,
+    _attach_secure_access_headers,
+)
 from opensandbox_server.services.k8s.list_helpers import (
     _build_list_sandboxes_response,
     build_sandbox_label_selector,
@@ -1790,6 +1794,7 @@ class KubernetesSandboxService(
                 )
             if expires is None:
                 _attach_secure_access_headers(endpoint, workload)
+                _attach_execd_auth_headers(endpoint, workload, port)
             _attach_egress_auth_headers(endpoint, workload, port)
             return endpoint
 
